@@ -45,6 +45,15 @@ export interface CachedEntitlements {
     apiDailyAllowance?: number;
   };
   validUntil: number;
+  billingStatus?:
+    | 'subscription_lapsed'
+    | 'renewal_verification_pending'
+    | 'renewal_verification_failed';
+  retryAfterSeconds?: number;
+  renewalVerificationFreshness?: {
+    status: 'not_applicable';
+    checkedAt: number;
+  };
 }
 
 export interface EntitlementCheckResult {
@@ -122,6 +131,53 @@ const ENV_PREFIX = process.env.DODO_PAYMENTS_ENVIRONMENT === 'live_mode' ? 'live
 
 // Cache TTL: 15 min — short enough that subscription expiry is reflected promptly (P2-5)
 const ENTITLEMENT_CACHE_TTL_SECONDS = 900;
+const LAPSED_BILLING_MARKER_TTL_SECONDS = 300;
+const NOT_APPLICABLE_VERIFICATION_TTL_SECONDS = 60;
+
+function isBillingVerificationStatus(
+  value: unknown,
+): value is NonNullable<CachedEntitlements['billingStatus']> {
+  return value === 'subscription_lapsed'
+    || value === 'renewal_verification_pending'
+    || value === 'renewal_verification_failed';
+}
+
+function billingMarkerTtlSeconds(entitlements: CachedEntitlements): number | null {
+  if (!isBillingVerificationStatus(entitlements.billingStatus)) return null;
+  if (entitlements.billingStatus === 'subscription_lapsed') {
+    return LAPSED_BILLING_MARKER_TTL_SECONDS;
+  }
+  const retryAfter = entitlements.retryAfterSeconds;
+  return Number.isFinite(retryAfter)
+    ? Math.max(1, Math.min(60, Math.ceil(retryAfter!)))
+    : 5;
+}
+
+function notApplicableVerificationTtlSeconds(
+  entitlements: CachedEntitlements,
+): number | null {
+  const marker = entitlements.renewalVerificationFreshness;
+  if (
+    marker?.status !== 'not_applicable'
+    || !Number.isFinite(marker.checkedAt)
+  ) {
+    return null;
+  }
+  const remainingMs = marker.checkedAt
+    + NOT_APPLICABLE_VERIFICATION_TTL_SECONDS * 1_000
+    - Date.now();
+  return remainingMs > 0
+    ? Math.max(1, Math.min(
+      NOT_APPLICABLE_VERIFICATION_TTL_SECONDS,
+      Math.ceil(remainingMs / 1_000),
+    ))
+    : null;
+}
+
+function entitlementMarkerTtlSeconds(entitlements: CachedEntitlements): number | null {
+  return billingMarkerTtlSeconds(entitlements)
+    ?? notApplicableVerificationTtlSeconds(entitlements);
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -164,6 +220,10 @@ async function _getEntitlementsImpl(userId: string): Promise<CachedEntitlements 
 
     if (cached && typeof cached === 'object') {
       const ent = cached as CachedEntitlements;
+      // Verification markers have their own short Redis TTL. Serve them even
+      // though validUntil is expired so cooldown requests stop at Redis instead
+      // of repeating the Convex action/claim chain.
+      if (entitlementMarkerTtlSeconds(ent) !== null) return ent;
       // Only use cached data if it hasn't expired AND has the post-U10 shape.
       //
       // Legacy cache entries written before plan 2026-05-10-001 U10 lack the
@@ -218,7 +278,12 @@ async function _getEntitlementsImpl(userId: string): Promise<CachedEntitlements 
       // very call paths this file gates — the same shape PR #3505 fixed for the
       // Clerk-only-no-Convex outlier in api/widget-agent.ts.
       try {
-        await setCachedJson(`entitlements:${ENV_PREFIX}:${userId}`, result, ENTITLEMENT_CACHE_TTL_SECONDS, true);
+        await setCachedJson(
+          `entitlements:${ENV_PREFIX}:${userId}`,
+          result,
+          entitlementMarkerTtlSeconds(result) ?? ENTITLEMENT_CACHE_TTL_SECONDS,
+          true,
+        );
       } catch (cacheErr) {
         console.warn('[entitlement-check] cache write failed (non-fatal):', cacheErr instanceof Error ? cacheErr.message : String(cacheErr));
       }
@@ -231,6 +296,57 @@ async function _getEntitlementsImpl(userId: string): Promise<CachedEntitlements 
     console.warn('[entitlement-check] getEntitlements failed:', err instanceof Error ? err.message : String(err));
     return null;
   }
+}
+
+/**
+ * Turns Convex's billing-verification metadata into the shared gateway denial
+ * contract. Callers use this before their ordinary tier/feature checks so a
+ * provider outage is never flattened into a misleading "upgrade required".
+ */
+export function getBillingVerificationDenial(
+  entitlements: CachedEntitlements | null | undefined,
+  corsHeaders: Record<string, string>,
+  requiredTier?: number,
+): Response | null {
+  const status = entitlements?.billingStatus;
+  if (!isBillingVerificationStatus(status)) return null;
+
+  const commonHeaders = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    'X-Billing-Verification': status,
+    ...corsHeaders,
+  };
+  const requiredTierBody = requiredTier == null ? {} : { requiredTier };
+
+  if (status === 'subscription_lapsed') {
+    return new Response(
+      JSON.stringify({
+        error: 'Subscription lapsed',
+        code: status,
+        ...requiredTierBody,
+      }),
+      { status: 403, headers: commonHeaders },
+    );
+  }
+
+  const rawRetryAfter = entitlements?.retryAfterSeconds;
+  const retryAfter = Number.isFinite(rawRetryAfter)
+    ? Math.max(1, Math.min(60, Math.ceil(rawRetryAfter!)))
+    : 5;
+  return new Response(
+    JSON.stringify({
+      error: status === 'renewal_verification_pending'
+        ? 'Renewal verification pending'
+        : 'Renewal verification failed',
+      code: status,
+      ...requiredTierBody,
+    }),
+    {
+      status: 503,
+      headers: { ...commonHeaders, 'Retry-After': String(retryAfter) },
+    },
+  );
 }
 
 /**
@@ -295,6 +411,11 @@ export async function checkEntitlementDetailed(
       ),
       entitlements: null,
     };
+  }
+
+  const billingDenial = getBillingVerificationDenial(ent, corsHeaders, requiredTier);
+  if (billingDenial) {
+    return { response: billingDenial, entitlements: ent };
   }
 
   if (ent.features.tier >= requiredTier) {

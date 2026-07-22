@@ -28,7 +28,13 @@ import {
 import { drainResponseHeaders, drainSuccessStatusOverride } from './_shared/response-headers';
 import { projectJsonResponse } from './_shared/response-projection';
 import { getRpcNoStoreReasonFromJson } from './_shared/cache-contract';
-import { checkEntitlementDetailed, getRequiredTier, getEntitlements, type CachedEntitlements } from './_shared/entitlement-check';
+import {
+  checkEntitlementDetailed,
+  getBillingVerificationDenial,
+  getRequiredTier,
+  getEntitlements,
+  type CachedEntitlements,
+} from './_shared/entitlement-check';
 import { resolveClerkSession } from './_shared/auth-session';
 import {
   INTERNAL_MCP_SIG_HEADER,
@@ -1015,6 +1021,15 @@ export function createDomainGateway(
       // re-check via the fallback path. Mirror the per-handler runProPreChecks
       // and authorize-pro entitlement guards.
       const ent = await getEntitlements(verified.userId);
+      const billingDenial = getBillingVerificationDenial(ent, corsHeaders);
+      if (billingDenial) {
+        emitRequest(
+          billingDenial.status,
+          billingDenial.status === 503 ? 'billing_verification_503' : 'tier_403',
+          null,
+        );
+        return billingDenial;
+      }
       if (
         !ent ||
         ent.features.tier < 1 ||
@@ -1195,16 +1210,41 @@ export function createDomainGateway(
     if (isUserApiKey && sessionUserId) {
       userKeyEntitlement = await getEntitlements(sessionUserId);
       recordUsageEntitlement(userKeyEntitlement);
-      // Fail-OPEN on an unresolved entitlement (null ⇒ transient Convex/cache
-      // failure, indistinguishable from "no row"): mirrors the #3199 block below
-      // and avoids 403-ing an ACTIVE subscriber fleet-wide during a backend
-      // blip. Reject only on an AFFIRMATIVELY inactive/expired entitlement — the
-      // systematic churn case (#4611), always resolvable under normal operation
-      // (the warm 15-min entitlement cache closes the leak; an outage degrades
-      // to prior behavior rather than denying paying customers).
+      const billingDenial = getBillingVerificationDenial(userKeyEntitlement, corsHeaders);
+      if (billingDenial) {
+        emitRequest(
+          billingDenial.status,
+          billingDenial.status === 503 ? 'billing_verification_503' : 'tier_403',
+          null,
+        );
+        return billingDenial;
+      }
+      // A validated wm_ key proves key ownership, not current paid access.
+      // getEntitlements() returns null for a missing row and for bounded
+      // verification failures/timeouts, so allowing null would turn a billing
+      // backend timeout into paid API access. Fail closed with a retryable 503;
+      // only an affirmative, current apiAccess entitlement may proceed.
+      if (!userKeyEntitlement) {
+        emitRequest(503, 'billing_verification_503', null);
+        return new Response(
+          JSON.stringify({
+            error: 'Unable to verify API access',
+            code: 'entitlement_verification_unavailable',
+          }),
+          {
+            status: 503,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store',
+              'Retry-After': '5',
+            },
+          },
+        );
+      }
       if (
-        userKeyEntitlement &&
-        (!userKeyEntitlement.features.apiAccess || userKeyEntitlement.validUntil < Date.now())
+        !userKeyEntitlement.features.apiAccess ||
+        userKeyEntitlement.validUntil < Date.now()
       ) {
         emitRequest(403, 'tier_403', null);
         return createGatewayAuthErrorResponse(
@@ -1253,6 +1293,15 @@ export function createDomainGateway(
           if (!allowed && session.userId) {
             const ent = await getEntitlements(session.userId);
             recordUsageEntitlement(ent);
+            const billingDenial = getBillingVerificationDenial(ent, corsHeaders);
+            if (billingDenial) {
+              emitRequest(
+                billingDenial.status,
+                billingDenial.status === 503 ? 'billing_verification_503' : 'tier_403',
+                null,
+              );
+              return billingDenial;
+            }
             allowed = !!ent && ent.features.tier >= 1 && ent.validUntil >= Date.now();
           }
           if (!allowed) {
@@ -1291,6 +1340,7 @@ export function createDomainGateway(
         const entReason: RequestReason =
           entitlementResponse.status === 401 ? 'auth_401'
           : entitlementResponse.status === 403 ? 'tier_403'
+          : entitlementResponse.status === 503 ? 'billing_verification_503'
           : 'ok';
         emitRequest(entitlementResponse.status, entReason, null);
         return entitlementResponse.status === 401 || entitlementResponse.status === 403
