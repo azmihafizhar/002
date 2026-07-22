@@ -4,17 +4,17 @@ import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Agent-facing pricing surfaces must not drift from the source of truth,
-// convex/config/productCatalog.ts (#4854). The /pro page has its own
-// freshness gate; these files are hand-maintained markdown/MDX with no
-// generator, so this guard extracts prices from the catalog SOURCE TEXT
-// (no import — convex modules don't load under tsx --test) and checks them
-// three ways (hardened after the post-#4867 review flagged the original
-// contains()-only version as brittle):
+// Agent- and crawler-facing pricing surfaces must not drift from the source
+// of truth, convex/config/productCatalog.ts (#4854). These files are
+// hand-maintained markdown/MDX or HTML, so this guard extracts prices from
+// the catalog SOURCE TEXT (no import — convex modules don't load under
+// tsx --test) and checks them four ways (hardened after the post-#4867 review
+// flagged the original contains()-only version as brittle):
 //   1. prose: each USD figure appears, tolerating thousands separators;
 //   2. pricing.md's embedded ```json block: numeric field comparison, so a
 //      stale machine-readable summary fails even when the prose was updated;
-//   3. the Commerce OpenAPI example product IDs still exist in the catalog.
+//   3. /pro's JSON-LD Offer prices and descriptions match catalog-backed data;
+//   4. the Commerce OpenAPI example product IDs still exist in the catalog.
 //
 // Run: node --test tests/pricing-docs-drift.test.mjs
 
@@ -23,15 +23,37 @@ const read = (p) => readFileSync(resolve(__dirname, '..', p), 'utf-8');
 
 const catalogSrc = read('convex/config/productCatalog.ts');
 
+const catalogEntrySourceFor = (planKey) => {
+  const blockStart = catalogSrc.indexOf(`\n  ${planKey}: {`);
+  assert.notEqual(blockStart, -1, `productCatalog.ts must contain a "${planKey}" entry`);
+  const remainder = catalogSrc.slice(blockStart + 1);
+  const nextEntry = remainder.slice(1).search(/\n  [A-Za-z_][A-Za-z0-9_]*: \{/);
+  return nextEntry === -1 ? remainder : remainder.slice(0, nextEntry + 1);
+};
+
 // planKey → priceCents for every publicly-priced subscription plan,
 // including the annual API plan the original docs omitted entirely.
 const PLAN_KEYS = ['pro_monthly', 'pro_annual', 'api_starter', 'api_starter_annual', 'api_business'];
 const priceCentsFor = (planKey) => {
-  const blockStart = catalogSrc.indexOf(`${planKey}: {`);
-  assert.notEqual(blockStart, -1, `productCatalog.ts must contain a "${planKey}" entry`);
-  const m = catalogSrc.slice(blockStart).match(/priceCents:\s*(\d+)/);
+  const m = catalogEntrySourceFor(planKey).match(/priceCents:\s*(\d+)/);
   assert.ok(m, `no priceCents found for ${planKey}`);
   return Number(m[1]);
+};
+
+const marketingFeaturesFor = (planKey) => {
+  const m = catalogEntrySourceFor(planKey).match(/marketingFeatures:\s*\[([\s\S]*?)\]/);
+  assert.ok(m, `no marketingFeatures found for ${planKey}`);
+  return [...m[1].matchAll(/"(?:\\.|[^"\\])*"/g)].map((match) => JSON.parse(match[0]));
+};
+
+const jsonLdOffersFor = (path) => {
+  const html = read(path);
+  const blocks = [...html.matchAll(/<script\b(?=[^>]*\btype="application\/ld\+json")[^>]*>\s*([\s\S]*?)\s*<\/script>/g)]
+    .map((match) => JSON.parse(match[1]));
+  const application = blocks.find((block) => block['@type'] === 'SoftwareApplication');
+  assert.ok(application, `${path} must contain SoftwareApplication JSON-LD`);
+  assert.ok(Array.isArray(application.offers), `${path} SoftwareApplication JSON-LD must contain an Offer array`);
+  return application.offers;
 };
 
 // $999 for even dollars, $39.99 otherwise — matching how the docs and the
@@ -99,6 +121,49 @@ test('pricing.md machine-readable JSON block matches productCatalog.ts numerical
     );
   }
   assert.equal(planByName.Free?.price_usd_monthly, 0, 'Free plan must stay $0 in the JSON summary');
+});
+
+test('/pro JSON-LD offers match productCatalog.ts prices and marketing features', () => {
+  const sourceOffers = jsonLdOffersFor('pro-test/index.html');
+  const deployedOffers = jsonLdOffersFor('public/pro/index.html');
+  assert.deepEqual(
+    deployedOffers,
+    sourceOffers,
+    'public/pro/index.html JSON-LD offers are stale — rebuild the /pro bundle'
+  );
+
+  const offerByName = Object.fromEntries(sourceOffers.map((offer) => [offer.name, offer]));
+  const PRICE_EXPECT = [
+    ['Free', 'free'],
+    ['Pro Monthly', 'pro_monthly'],
+    ['Pro Annual', 'pro_annual'],
+    ['API Starter Monthly', 'api_starter'],
+    ['API Starter Annual', 'api_starter_annual'],
+    ['API Business', 'api_business'],
+  ];
+  for (const [offerName, planKey] of PRICE_EXPECT) {
+    assert.ok(offerByName[offerName], `JSON-LD must contain the "${offerName}" offer`);
+    assert.equal(
+      Number(offerByName[offerName].price),
+      priceCentsFor(planKey) / 100,
+      `JSON-LD ${offerName} price is stale vs productCatalog.ts ${planKey}`
+    );
+  }
+
+  const FEATURE_OFFERS = [
+    ['free', 'Free'],
+    ['pro_monthly', 'Pro Monthly'],
+    ['api_starter', 'API Starter Monthly'],
+    ['api_business', 'API Business'],
+  ];
+  for (const [planKey, offerName] of FEATURE_OFFERS) {
+    for (const feature of marketingFeaturesFor(planKey)) {
+      assert.ok(
+        offerByName[offerName].description.toLocaleLowerCase().includes(feature.toLocaleLowerCase()),
+        `JSON-LD ${offerName} description is missing catalog marketing feature: "${feature}"`
+      );
+    }
+  }
 });
 
 // The Dodo product IDs are surfaced by GET /api/product-catalog, and
